@@ -1,0 +1,603 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Management.Instrumentation;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+using BizHawk.Client.Common;
+using BizHawk.Client.EmuHawk;
+using BizHawk.Common;
+using BizHawk.Common.StringExtensions;
+using BizHawk.Emulation.Common;
+
+namespace MyTool
+{
+	// Aborted project. Use MovieTransfer instead.
+
+	[ExternalTool("Tasproj Converter")]
+	internal class MovieConverterForm : ToolFormBase, IExternalToolForm, IToolFormAutoConfig
+	{
+		protected override string WindowTitleStatic => "MyTool";
+
+		private MenuStrip MainToolStrip;
+
+		// my controls
+		private Label inputFilenameLabel;
+		private Label outputFilenameLabel;
+		private Button chooseInputButton;
+		private Button chooseOutputButton;
+		private Button convertButton;
+		private CheckBox fastConvertBox;
+		private Label statusLabel;
+
+		// state
+		private string _inputFile = "";
+		private string _outputFile = "";
+
+		[RequiredService]
+		private IEmulator _emulator { get; set; } = null!;
+
+		[RequiredApi]
+		private IJoypadApi _inputApi { get; set; } = null!;
+
+		public MovieConverterForm()
+		{
+			SuspendLayout();
+			Controls.Add(inputFilenameLabel = new Label { AutoSize = true, Text = "Input file: ", Top = 24, Left = 5 });
+			Controls.Add(outputFilenameLabel = new Label { AutoSize = true, Text = "Output file: ", Top = 42, Left = 5 });
+			Controls.Add(chooseInputButton = new Button { Text = "Choose input file", Top = 64, Left = 10 });
+			Controls.Add(chooseOutputButton = new Button { Text = "Choose output file", Top = 64, Left = 90 });
+			Controls.Add(convertButton = new Button { Text = "Convert", Top = 64, Left = 180 });
+			Controls.Add(fastConvertBox = new CheckBox { Text = "Fast convert branches", AutoSize = true, Top = 88, Left = 10 });
+			Controls.Add(statusLabel = new Label { AutoSize = true, Text = "", Top = 110, Left = 5 });
+			fastConvertBox.Checked = true;
+
+			this.Width = 340;
+
+			chooseInputButton.Click += ChooseInput;
+			chooseOutputButton.Click += ChooseOutput;
+			convertButton.Click += Convert;
+
+			// IToolFormAutoConfig
+			MainToolStrip = new();
+			MainToolStrip.Items.Add(new ToolStripMenuItem("Settings"));
+			Controls.Add(MainToolStrip);
+
+			ResumeLayout(performLayout: false);
+			PerformLayout();
+		}
+
+		private void ChooseInput(object sender, EventArgs e)
+		{
+			OpenFileDialog ofd = new()
+			{
+				InitialDirectory = Config!.PathEntries.MovieAbsolutePath(),
+				DefaultExt = "tasproj",
+				Filter = "TasProject (tasproj)|*.tasproj",
+			};
+			if (ofd.ShowDialog() != DialogResult.Cancel)
+			{
+				_inputFile = ofd.FileName;
+				inputFilenameLabel.Text = $"Input file: {_inputFile}";
+			}
+		}
+
+		private void ChooseOutput(object sender, EventArgs e)
+		{
+			SaveFileDialog sfd = new()
+			{
+				InitialDirectory = Config!.PathEntries.MovieAbsolutePath(),
+				DefaultExt = "tasproj",
+				Filter = "TasProject (tasproj)|*.tasproj",
+			};
+			if (sfd.ShowDialog() != DialogResult.Cancel)
+			{
+				_outputFile = sfd.FileName;
+				outputFilenameLabel.Text = $"Output file: {_outputFile}";
+			}
+		}
+
+		private void SetStatus(string status)
+		{
+			statusLabel.Text = status;
+			Refresh();
+		}
+
+		private IMovieController ControllerFromKey(string key)
+		{
+			string[] keys = key.Replace("#", "").Split(new char[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+			ControllerDefinition d = new("keyed controller");
+			foreach (var k in keys)
+			{
+				if (_emulator.ControllerDefinition.BoolButtons.Contains(k))
+				{
+					d.BoolButtons.Add(k);
+				}
+				else if (_emulator.ControllerDefinition.Axes.ContainsKey(k))
+				{
+					d.Axes.Add(k, _emulator.ControllerDefinition.Axes[k]);
+				}
+				else
+				{
+					MessageBox.Show("Unexpected button name in movie file: " + k);
+				}
+			}
+
+			return MovieSession.GenerateMovieController(d.MakeImmutable(), key); // doesn't need key?
+		}
+
+		// Ripped from TAStudio
+		private Dictionary<string, RollColumn> GetColumnsByCopyingTAStudioLogic()
+		{
+			IEnumerable<(string Name, string Mnemonic, int MaxLength)> MnemonicMap()
+			{
+				if (MovieSession.MovieController.Definition.MnemonicsCache is null)
+					throw new InvalidOperationException("Can't build mnemonic map with empty mnemonics cache");
+
+				foreach (var playerControls in MovieSession.MovieController.Definition.ControlsOrdered)
+				{
+					foreach ((string name, AxisSpec? axisSpec) in playerControls)
+					{
+						if (axisSpec.HasValue)
+						{
+							string mnemonic = Bk2MnemonicLookup.LookupAxis(name, _emulator.SystemId);
+							yield return (name, mnemonic, axisSpec.Value.MaxDigits);
+						}
+						else
+						{
+							yield return (name, MovieSession.MovieController.Definition.MnemonicsCache[name].ToString(), 1);
+						}
+					}
+				}
+			}
+
+			string[] N64CButtonSuffixes = { " C Up", " C Down", " C Left", " C Right" };
+			Dictionary<string, RollColumn> cols = new();
+			foreach ((string name, string mnemonic0, int maxLength) in MnemonicMap())
+			{
+				var mnemonic = _emulator.SystemId is VSystemID.Raw.N64 && N64CButtonSuffixes.Any(name.EndsWithOrdinal)
+					? $"c{mnemonic0.ToUpperInvariant()}" // prepend 'c' to differentiate from L/R buttons -- this only affects the column headers
+					: mnemonic0;
+
+				var type = MovieSession.MovieController.Definition.Axes.ContainsKey(name) ? ColumnType.Axis : ColumnType.Boolean;
+
+				cols[name] = new(
+					name: name,
+					verticalWidth: (Math.Max(maxLength, mnemonic.Length) * 6) + 14,
+					horizontalHeight: (maxLength * 6) + 14,
+					type: type,
+					text: mnemonic)
+				{
+					Rotatable = type is ColumnType.Axis,
+				};
+			}
+
+			return cols;
+		}
+
+		string inputKey = "";
+		List<string> convertInputs(TextReader tr, bool isBranch = false)
+		{
+			List<string> inputList = new();
+			string line = "";
+			if (!isBranch)
+			{
+				while (!line.StartsWith("LogKey:"))
+					line = tr.ReadLine();
+				inputKey = line.Substring(8).Trim();
+			}
+			line = tr.ReadLine();
+			while (!string.IsNullOrEmpty(line) && !line.Contains("[/Input]"))
+			{
+				inputList.Add(line);
+				line = tr.ReadLine();
+			}
+			// Convert input lines.
+			IMovieController inputController = ControllerFromKey(inputKey);
+			List<string> newInputList = new();
+			foreach (string input in inputList)
+			{
+				inputController.SetFromMnemonic(input);
+				MovieSession.MovieController.SetFrom(inputController);
+				newInputList.Add(Bk2LogEntryGenerator.GenerateLogEntry(MovieSession.MovieController));
+			}
+			return newInputList;
+		}
+
+		ZipStateLoader loader = null!;
+		ZipStateSaver writer = null!;
+		void CopyLump(BinaryStateLump lump, ZipStateSaver writer)
+		{
+			loader.GetLump(lump, false, (br) => 
+			{
+				writer.PutLump(lump, (s) =>
+				{
+					br.BaseStream.CopyTo(s);
+				}, true);
+			});
+		}
+
+
+		private void Convert(object sender, EventArgs e)
+		{
+			if (!File.Exists(_inputFile))
+			{
+				MessageBox.Show("Input file does not exist.");
+				return;
+			}
+
+			if (Tools.IsLoaded<TAStudio>())
+				Tools.Close<TAStudio>();
+			if (Tools.IsLoaded<TAStudio>())
+				return;
+
+			loader = ZipStateLoader.LoadAndDetect(_inputFile, true);
+			int minorVersion = -1;
+			int majorVersion = -1;
+			loader.GetLump(BinaryStateLump.BizVersion, true, (tr) =>
+			{
+				string line = tr.ReadLine();
+				if (!line.StartsWith("Version "))
+					throw new Exception("Invalid BizHawk version.");
+				int indexStart = 8;
+				int indexEnd = line.IndexOf('.', indexStart);
+				majorVersion = int.Parse(line.Substring(indexStart, indexEnd - indexStart));
+				indexStart = indexEnd + 1;
+				indexEnd = line.IndexOf('.', indexStart);
+				if (indexEnd == -1)
+					minorVersion = 0;
+				else
+					minorVersion = int.Parse(line.Substring(indexStart, indexEnd - indexStart));
+			});
+			
+			if (majorVersion != 2)
+				throw new Exception("Unknown BizHawk version.");
+
+			// Get core from Header, and from current client
+			SetStatus("Validating game.");
+			bool abort = false;
+			loader.GetLump(BinaryStateLump.Movieheader, true, (tr) =>
+			{
+				string line = "";
+				while (!line.StartsWith("SHA1 "))
+					line = tr.ReadLine();
+				line = line.Substring(5).Trim();
+				if (line != Game.Hash)
+				{
+					MessageBox.Show("You must load the game that the movie was made for first!");
+					abort = true;
+				}
+			});
+			if (abort) return;
+
+			// We have to make a temporary .bk2 movie, to ensure we have a valid state on frame 0.
+			// Before doing that, we have to check the sync settings.
+			SetStatus("Checking sync settings");
+			SettingsAdapter sa = new(_emulator, () => true, (_) => { }, () => true, (_) => { });
+			JsonNode? syncSettingsToWrite = null;
+			bool modifiedSyncSettings = false;
+			if (sa.HasSyncSettings)
+			{
+				JsonNode currentSyncSettings = JsonNode.Parse(ConfigService.SaveWithType(sa.GetSyncSettings()))!;
+				JsonNode movieSyncSettings = null!;
+				bool movieHasSync = loader.GetLump(BinaryStateLump.SyncSettings, false, (tr) =>
+				{
+					movieSyncSettings = JsonNode.Parse(tr.ReadToEnd())!;
+				});
+				if (movieHasSync)
+				{
+					// Check for added settings
+					foreach (var kvp in currentSyncSettings["o"]!.AsObject())
+					{
+						if (!movieSyncSettings["o"]!.AsObject().ContainsKey(kvp.Key))
+						{
+							movieSyncSettings["o"]!.AsObject()[kvp.Key] = kvp.Value!.DeepClone();
+							modifiedSyncSettings = true;
+						}
+					}
+					// Check for removed settings
+					foreach (var kvp in movieSyncSettings["o"]!.AsObject())
+					{
+						if (!currentSyncSettings["o"]!.AsObject().ContainsKey(kvp.Key))
+						{
+							movieSyncSettings["o"]!.AsObject().Remove(kvp.Key);
+							modifiedSyncSettings = true;
+						}
+					}
+					syncSettingsToWrite = movieSyncSettings;
+				}
+				else
+				{
+					syncSettingsToWrite = currentSyncSettings;
+				}
+			}
+			if (modifiedSyncSettings)
+				MessageBox.Show("The available sync settings have changed, and the converted movie's sync settings were updated according to current sync settings.");
+
+			// Now, the temporary .bk2.
+			SetStatus("Creating temporary bk2");
+			string tempFilePath = Path.GetTempFileName();
+			ZipStateSaver bk2Saver = new(tempFilePath, 5);
+			CopyLump(BinaryStateLump.Movieheader, bk2Saver);
+			CopyLump(BinaryStateLump.MovieSaveRam, bk2Saver);
+			CopyLump(BinaryStateLump.UserData, bk2Saver);
+			CopyLump(BinaryStateLump.Corestate, bk2Saver);
+			CopyLump(BinaryStateLump.CorestateText, bk2Saver);
+			if (syncSettingsToWrite != null)
+			{
+				bk2Saver.PutLump(BinaryStateLump.SyncSettings, (tr) =>
+				{
+					tr.WriteLine(syncSettingsToWrite.ToJsonString());
+				});
+			}
+			bk2Saver.PutLump(BinaryStateLump.Input, (tr) =>
+			{
+				tr.WriteLine("[Input]");
+				tr.Write("LogKey:");
+				tr.WriteLine(Bk2LogEntryGenerator.GenerateLogKey(MovieSession.MovieController.Definition));
+				tr.WriteLine("[/Input]");
+			});
+			bk2Saver.Dispose();
+			
+			IMovie tempMovie = new Bk2Movie(MovieSession, tempFilePath);
+			tempMovie.Load(); // WHY DO WE NEED THIS!?
+			MainForm.StartNewMovie(tempMovie, false);
+			MainForm.PauseEmulator();
+			MovieSession.StopMovie(false);
+			File.Delete(tempFilePath);
+
+			writer = new(_outputFile, 9);
+			if (syncSettingsToWrite != null)
+			{
+				writer.PutLump(BinaryStateLump.SyncSettings, (tr) =>
+				{
+					tr.WriteLine(syncSettingsToWrite.ToJsonString());
+				});
+			}
+
+			// Copy un-modified things
+			SetStatus("Copying data to new file");
+			CopyLump(BinaryStateLump.StateHistorySettings, writer); // When we get the new state manager, convert this.
+			CopyLump(BinaryStateLump.Comments, writer);
+			CopyLump(BinaryStateLump.Movieheader, writer);
+			CopyLump(BinaryStateLump.Input, writer);
+			CopyLump(BinaryStateLump.LagLog, writer);
+			CopyLump(BinaryStateLump.Markers, writer);
+			CopyLump(BinaryStateLump.MovieSaveRam, writer);
+			CopyLump(BinaryStateLump.Session, writer);
+			CopyLump(BinaryStateLump.Subtitles, writer);
+			CopyLump(BinaryStateLump.Corestate, writer);
+			CopyLump(BinaryStateLump.CorestateText, writer);
+			CopyLump(BinaryStateLump.UserData, writer);
+			bool hasVerificationLog = loader.GetLump(BinaryStateLump.VerificationLog, false, (TextReader _) => { });
+			if (hasVerificationLog)
+			{
+				MessageBox.Show("Your movie has a verification log. This converter will not re-verify it.");
+				CopyLump(BinaryStateLump.VerificationLog, writer);
+			}
+
+			// convert client settings
+			SetStatus("Converting client settings");
+			loader.GetLump(BinaryStateLump.ClientSettings, false, (tr) => 
+			{
+				writer.PutLump(BinaryStateLump.ClientSettings, (s) =>
+				{
+					// namespace
+					string json = tr.ReadLine();
+					json = json.Replace("InputRollSettings, EmuHawk", "InputRollSettings, BizHawk.Client.EmuHawk");
+					// Now we have to handle columns.
+					JsonNode jdoc = JsonNode.Parse(json)!;
+					JsonArray colElements = jdoc["o"]!["Columns"]!.AsArray();
+					Dictionary<string, JsonNode> colMap = new();
+					foreach (JsonNode? col in colElements)
+					{
+						if (col!["Name"] == null) throw new Exception("Invalid client settings in movie.");
+						if (col["Text"] == null) throw new Exception("Invalid client settings in movie.");
+						string? name = (string)col["Name"]!;
+						if (name != "CursorColumn" && name != "FrameColumn" && name != null)
+							colMap[name] = col;
+					}
+					
+					Dictionary<string, RollColumn> currentCoreCols = GetColumnsByCopyingTAStudioLogic();
+					foreach (var kvp in currentCoreCols)
+					{
+						// if not already in colMap, add.
+						if (!colMap.ContainsKey(kvp.Key))
+						{
+							RollColumn c = kvp.Value;
+							JsonObject jc = new JsonObject();
+							jc["Width"] = c.Width;
+							jc["Left"] = c.Left;
+							jc["Right"] = c.Right;
+							jc["Name"] = c.Name;
+							jc["Text"] = c.Text;
+							jc["Type"] = (int)c.Type;
+							jc["Visible"] = c.Visible;
+							jc["Emphasis"] = c.Emphasis;
+							jc["Rotatable"] = c.Rotatable;
+							colElements.Add(jc);
+						}
+					}
+
+					foreach (var kvp in colMap)
+					{
+						// if not in current, remove
+						if (!currentCoreCols.ContainsKey(kvp.Key))
+							colElements.Remove(colElements.First(n => (string)n!["Name"]! == kvp.Key));
+					}
+					
+					s.Write(jdoc.ToJsonString());
+				}, true);
+			});
+
+			// input log
+			SetStatus("Converting input log");
+			loader.GetLump(BinaryStateLump.Input, true, (TextReader tr) =>
+			{
+				List<string> newInputs = convertInputs(tr);
+				writer.PutLump(BinaryStateLump.Input, (tr) =>
+				{
+					tr.WriteLine("[Input]");
+					tr.Write("LogKey:");
+					tr.WriteLine(Bk2LogEntryGenerator.GenerateLogKey(MovieSession.MovieController.Definition));
+					foreach (string inputLine in newInputs)
+						tr.WriteLine(inputLine);
+					tr.WriteLine("[/Input]");
+				});
+			});
+
+			// Delete greenzone (it wasn't copied)
+
+			// Branches! Uh-oh.
+			// Convert branches
+			SetStatus("Converting branches");
+			statable = _emulator.ServiceProvider.GetService<IStatable>();
+			if (statable == null && _inputFile.EndsWith(".tasproj"))
+			{
+				MessageBox.Show("Failed to convert movie: Current emulator does not support savestates???");
+				return;
+			}
+			frameZeroState = statable.CloneSavestate();
+
+			nheader = new(BinaryStateLump.BranchHeader);
+			ncore = new(BinaryStateLump.BranchCoreData);
+			ninput = new(BinaryStateLump.BranchInputLog);
+			nframebuffer = new(BinaryStateLump.BranchFrameBuffer);
+			ncoreframebuffer = new(BinaryStateLump.BranchCoreFrameBuffer);
+			nmarkers = new(BinaryStateLump.BranchMarkers);
+			nusertext = new(BinaryStateLump.BranchUserText);
+			bnum = 0;
+
+			_doingBranches = true;
+			UpdateAfter();
+			if (!fastConvertBox.Checked)
+				MainForm.UnpauseEmulator();
+		}
+
+		private bool _doingBranches = false;
+		IStatable statable = null!;
+		byte[] frameZeroState = Array.Empty<byte>();
+
+		IndexedStateLump nheader = new(BinaryStateLump.BranchHeader);
+		IndexedStateLump ncore = new(BinaryStateLump.BranchCoreData);
+		IndexedStateLump ninput = new(BinaryStateLump.BranchInputLog);
+		IndexedStateLump nframebuffer = new(BinaryStateLump.BranchFrameBuffer);
+		IndexedStateLump ncoreframebuffer = new(BinaryStateLump.BranchCoreFrameBuffer);
+		IndexedStateLump nmarkers = new(BinaryStateLump.BranchMarkers);
+		IndexedStateLump nusertext = new(BinaryStateLump.BranchUserText);
+		int bnum = 0;
+
+		private int _waitingForBranchFrame = -1;
+		private List<string>? _branchInputs = null;
+		private void CopyNextBranch()
+		{
+			SetStatus($"Converting branch {bnum}");
+			bnum++;
+
+			CopyLump(nframebuffer, writer);
+			CopyLump(ncoreframebuffer, writer);
+			CopyLump(nmarkers, writer);
+			CopyLump(nusertext, writer);
+			// Convert inputs
+			_branchInputs = null!;
+			loader.GetLump(ninput, true, (tr) =>
+			{
+				_branchInputs = convertInputs(tr, true);
+				writer.PutLump(ninput, (tr) =>
+				{
+					foreach (string inputLine in _branchInputs)
+						tr.WriteLine(inputLine);
+				});
+			});
+
+			if (fastConvertBox.Checked)
+			{
+				// Update the state
+				writer.PutLump(ncore, (br) => br.Write(frameZeroState));
+				// Update the header's frame number
+				loader.GetLump(nheader, true, (tr) =>
+				{
+					JsonNode header = JsonNode.Parse(tr.ReadToEnd())!;
+					header["Frame"] = 0;
+					writer.PutLump(nheader, (tr) => tr.WriteLine(header.ToJsonString()));
+				});
+				_waitingForBranchFrame = -1;
+			}
+			else
+			{
+				CopyLump(nheader, writer);
+				// GET THE STATE
+				int frame = 0;
+				loader.GetLump(nheader, true, (tr) =>
+				{
+					JsonNode header = JsonNode.Parse(tr.ReadToEnd())!;
+					frame = (int)header["Frame"]!;
+				});
+				statable.LoadStateBinary(frameZeroState);
+				_waitingForBranchFrame = frame;
+			}
+		}
+
+		protected override void UpdateAfter()
+		{
+			base.UpdateAfter();
+			if (!_doingBranches)
+				return;
+
+			while (_waitingForBranchFrame == -1)
+			{
+				bool branchExists = loader.GetLump(nheader, false, (TextReader _) => { });
+				if (!branchExists)
+				{
+					_doingBranches = false;
+					SetStatus("Done!");
+					writer.Dispose();
+					loader.Dispose();
+					return;
+				}
+
+				CopyNextBranch();
+
+				if (fastConvertBox.Checked)
+				{
+					nheader.Increment();
+					ncore.Increment();
+					ninput.Increment();
+					nframebuffer.Increment();
+					ncoreframebuffer.Increment();
+					nmarkers.Increment();
+					nusertext.Increment();
+				}
+			}
+
+			if (_waitingForBranchFrame != -1)
+			{
+				if (_emulator.Frame < _branchInputs!.Count)
+					_inputApi.SetFromMnemonicStr(_branchInputs[_emulator.Frame]);
+
+				if (_emulator.Frame == _waitingForBranchFrame)
+				{
+					byte[] branchState = statable.CloneSavestate();
+					writer.PutLump(ncore, (br) => br.Write(branchState));
+					_waitingForBranchFrame = -1;
+				}
+			}
+
+			if (_waitingForBranchFrame == -1)
+			{
+				nheader.Increment();
+				ncore.Increment();
+				ninput.Increment();
+				nframebuffer.Increment();
+				ncoreframebuffer.Increment();
+				nmarkers.Increment();
+				nusertext.Increment();
+			}
+		}
+	}
+}
