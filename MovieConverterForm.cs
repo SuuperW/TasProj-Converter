@@ -17,8 +17,6 @@ using BizHawk.Emulation.Common;
 
 namespace MyTool
 {
-	// Aborted project. Use MovieTransfer instead.
-
 	[ExternalTool("Tasproj Converter")]
 	internal class MovieConverterForm : ToolFormBase, IExternalToolForm, IToolFormAutoConfig
 	{
@@ -556,6 +554,7 @@ namespace MyTool
 				{
 					_doingBranches = false;
 					SetStatus("Done!");
+					MainForm.PauseEmulator();
 					writer.Dispose();
 					loader.Dispose();
 					return;
@@ -599,5 +598,7 @@ namespace MyTool
 				nusertext.Increment();
 			}
 		}
+
+		protected override void FastUpdateAfter() => UpdateAfter();
 	}
 }
