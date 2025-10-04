@@ -360,7 +360,6 @@ namespace MyTool
 
 			// Copy un-modified things
 			SetStatus("Copying data to new file");
-			CopyLump(BinaryStateLump.StateHistorySettings, writer); // When we get the new state manager, convert this.
 			CopyLump(BinaryStateLump.Comments, writer);
 			CopyLump(BinaryStateLump.Movieheader, writer);
 			CopyLump(BinaryStateLump.Input, writer);
@@ -378,58 +377,82 @@ namespace MyTool
 				MessageBox.Show("Your movie has a verification log. This converter will not re-verify it.");
 				CopyLump(BinaryStateLump.VerificationLog, writer);
 			}
+			loader.GetLump(BinaryStateLump.StateHistorySettings, false, (tr) => 
+			{
+				string json = tr.ReadLine();
+				JsonObject jdoc = JsonNode.Parse(json)!.AsObject();
+				if (!jdoc.ContainsKey("$type") && jdoc.ContainsKey("CurrentBufferSize"))
+				{
+					int size1 = (int)jdoc["CurrentBufferSize"]!;
+					int size2 = (int)jdoc["RecentBufferSize"]!;
+					int size3 = (int)jdoc["GapsBufferSize"]!;
+					jdoc = new();
+					jdoc["$type"] = "BizHawk.Client.Common.PagedStateManager+PagedSettings, BizHawk.Client.Common";
+					if (size1 != 256 || size2 != 128 || size3 != 64)
+					{
+						jdoc["TotalMemoryLimitMB"]  = size1 + size2 + size3;
+						// everything else left blank, they'll use the defaults
+					}
+					json = jdoc.ToJsonString();
+				}
+
+				writer.PutLump(BinaryStateLump.StateHistorySettings, (s) =>
+				{
+					s.WriteLine(json);
+				});
+			});
 
 			// convert client settings
 			SetStatus("Converting client settings");
 			loader.GetLump(BinaryStateLump.ClientSettings, false, (tr) => 
 			{
+				// namespace
+				string json = tr.ReadLine();
+				json = json.Replace("InputRollSettings, EmuHawk", "InputRollSettings, BizHawk.Client.EmuHawk");
+				// Now we have to handle columns.
+				JsonNode jdoc = JsonNode.Parse(json)!;
+				JsonArray colElements = jdoc["o"]!["Columns"]!.AsArray();
+				Dictionary<string, JsonNode> colMap = new();
+				foreach (JsonNode? col in colElements)
+				{
+					if (col!["Name"] == null) throw new Exception("Invalid client settings in movie.");
+					if (col["Text"] == null) throw new Exception("Invalid client settings in movie.");
+					string? name = (string)col["Name"]!;
+					if (name != "CursorColumn" && name != "FrameColumn" && name != null)
+						colMap[name] = col;
+				}
+					
+				Dictionary<string, RollColumn> currentCoreCols = GetColumnsByCopyingTAStudioLogic();
+				foreach (var kvp in currentCoreCols)
+				{
+					// if not already in colMap, add.
+					if (!colMap.ContainsKey(kvp.Key))
+					{
+						RollColumn c = kvp.Value;
+						JsonObject jc = new JsonObject();
+						jc["Width"] = c.Width;
+						jc["Left"] = c.Left;
+						jc["Right"] = c.Right;
+						jc["Name"] = c.Name;
+						jc["Text"] = c.Text;
+						jc["Type"] = (int)c.Type;
+						jc["Visible"] = c.Visible;
+						jc["Emphasis"] = c.Emphasis;
+						jc["Rotatable"] = c.Rotatable;
+						colElements.Add(jc);
+					}
+				}
+
+				foreach (var kvp in colMap)
+				{
+					// if not in current, remove
+					if (!currentCoreCols.ContainsKey(kvp.Key))
+						colElements.Remove(colElements.First(n => (string)n!["Name"]! == kvp.Key));
+				}
+					
 				writer.PutLump(BinaryStateLump.ClientSettings, (s) =>
 				{
-					// namespace
-					string json = tr.ReadLine();
-					json = json.Replace("InputRollSettings, EmuHawk", "InputRollSettings, BizHawk.Client.EmuHawk");
-					// Now we have to handle columns.
-					JsonNode jdoc = JsonNode.Parse(json)!;
-					JsonArray colElements = jdoc["o"]!["Columns"]!.AsArray();
-					Dictionary<string, JsonNode> colMap = new();
-					foreach (JsonNode? col in colElements)
-					{
-						if (col!["Name"] == null) throw new Exception("Invalid client settings in movie.");
-						if (col["Text"] == null) throw new Exception("Invalid client settings in movie.");
-						string? name = (string)col["Name"]!;
-						if (name != "CursorColumn" && name != "FrameColumn" && name != null)
-							colMap[name] = col;
-					}
-					
-					Dictionary<string, RollColumn> currentCoreCols = GetColumnsByCopyingTAStudioLogic();
-					foreach (var kvp in currentCoreCols)
-					{
-						// if not already in colMap, add.
-						if (!colMap.ContainsKey(kvp.Key))
-						{
-							RollColumn c = kvp.Value;
-							JsonObject jc = new JsonObject();
-							jc["Width"] = c.Width;
-							jc["Left"] = c.Left;
-							jc["Right"] = c.Right;
-							jc["Name"] = c.Name;
-							jc["Text"] = c.Text;
-							jc["Type"] = (int)c.Type;
-							jc["Visible"] = c.Visible;
-							jc["Emphasis"] = c.Emphasis;
-							jc["Rotatable"] = c.Rotatable;
-							colElements.Add(jc);
-						}
-					}
-
-					foreach (var kvp in colMap)
-					{
-						// if not in current, remove
-						if (!currentCoreCols.ContainsKey(kvp.Key))
-							colElements.Remove(colElements.First(n => (string)n!["Name"]! == kvp.Key));
-					}
-					
-					s.Write(jdoc.ToJsonString());
+					s.WriteLine(jdoc.ToJsonString());
 				}, true);
 			});
 
