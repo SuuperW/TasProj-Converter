@@ -220,6 +220,50 @@ namespace MyTool
 			});
 		}
 
+		IndexedStateLump nheader = new(BinaryStateLump.BranchHeader);
+		IndexedStateLump ncore = new(BinaryStateLump.BranchCoreData);
+		IndexedStateLump ninput = new(BinaryStateLump.BranchInputLog);
+		IndexedStateLump nframebuffer = new(BinaryStateLump.BranchFrameBuffer);
+		IndexedStateLump ncoreframebuffer = new(BinaryStateLump.BranchCoreFrameBuffer);
+		IndexedStateLump nmarkers = new(BinaryStateLump.BranchMarkers);
+		IndexedStateLump nusertext = new(BinaryStateLump.BranchUserText);
+		int bnum = 0;
+
+		private static int DivergentPoint(List<string> currentLog, List<string> newLog, int checkUpTo)
+		{
+			int max = Math.Min(newLog.Count, currentLog.Count);
+			if (max > checkUpTo)
+				max = checkUpTo;
+
+			for (int i = 0; i < max; i++)
+			{
+				if (newLog[i] != currentLog[i])
+				{
+					return i;
+				}
+			}
+
+			if (newLog.Count != currentLog.Count)
+				return max;
+
+			return -1;
+		}
+
+
+		private List<List<string>> _branchInputs = new();
+		private class StateThing
+		{
+			public class SM
+			{
+				public int frame;
+				public int branch;
+			}
+
+			public byte[]? stateToLoad;
+			public List<SM> statesToMake = new();
+			public int endFrame;
+		}
+		private List<StateThing> _statesForBranches = new();
 
 		private void Convert(object sender, EventArgs e)
 		{
@@ -240,17 +284,25 @@ namespace MyTool
 			loader.GetLump(BinaryStateLump.BizVersion, true, (tr) =>
 			{
 				string line = tr.ReadLine();
-				if (!line.StartsWith("Version "))
-					throw new Exception("Invalid BizHawk version.");
-				int indexStart = 8;
-				int indexEnd = line.IndexOf('.', indexStart);
-				majorVersion = int.Parse(line.Substring(indexStart, indexEnd - indexStart));
-				indexStart = indexEnd + 1;
-				indexEnd = line.IndexOf('.', indexStart);
-				if (indexEnd == -1)
-					minorVersion = 0;
+				if (line.StartsWith("GIT "))
+				{
+					majorVersion = 2;
+					minorVersion = 11;
+				}
 				else
-					minorVersion = int.Parse(line.Substring(indexStart, indexEnd - indexStart));
+				{
+					if (!line.StartsWith("Version "))
+						throw new Exception($"Invalid BizHawk version. {line.Trim()}");
+					int indexStart = 8;
+					int indexEnd = line.IndexOf('.', indexStart);
+					majorVersion = int.Parse(line.Substring(indexStart, indexEnd - indexStart));
+					indexStart = indexEnd + 1;
+					indexEnd = line.IndexOf('.', indexStart);
+					if (indexEnd == -1)
+						minorVersion = 0;
+					else
+						minorVersion = int.Parse(line.Substring(indexStart, indexEnd - indexStart));
+				}
 			});
 			
 			if (majorVersion != 2)
@@ -476,14 +528,18 @@ namespace MyTool
 
 			// Branches! Uh-oh.
 			// Convert branches
+			if (!_inputFile.EndsWith(".tasproj"))
+			{
+				MessageBox.Show("Is this a tasproj? If so, rename it so the file extension is tasproj.");
+				return;
+			}
 			SetStatus("Converting branches");
 			statable = _emulator.ServiceProvider.GetService<IStatable>();
-			if (statable == null && _inputFile.EndsWith(".tasproj"))
+			if (statable == null)
 			{
 				MessageBox.Show("Failed to convert movie: Current emulator does not support savestates???");
 				return;
 			}
-			frameZeroState = statable.CloneSavestate();
 
 			nheader = new(BinaryStateLump.BranchHeader);
 			ncore = new(BinaryStateLump.BranchCoreData);
@@ -492,126 +548,74 @@ namespace MyTool
 			ncoreframebuffer = new(BinaryStateLump.BranchCoreFrameBuffer);
 			nmarkers = new(BinaryStateLump.BranchMarkers);
 			nusertext = new(BinaryStateLump.BranchUserText);
-			bnum = 0;
 
-			_doingBranches = true;
-			UpdateAfter();
-			if (!fastConvertBox.Checked)
-				MainForm.UnpauseEmulator();
-		}
+			_doingBranches = !fastConvertBox.Checked;
+			_branchInputs = new();
+			_statesForBranches = new();
 
-		private bool _doingBranches = false;
-		IStatable statable = null!;
-		byte[] frameZeroState = Array.Empty<byte>();
-
-		IndexedStateLump nheader = new(BinaryStateLump.BranchHeader);
-		IndexedStateLump ncore = new(BinaryStateLump.BranchCoreData);
-		IndexedStateLump ninput = new(BinaryStateLump.BranchInputLog);
-		IndexedStateLump nframebuffer = new(BinaryStateLump.BranchFrameBuffer);
-		IndexedStateLump ncoreframebuffer = new(BinaryStateLump.BranchCoreFrameBuffer);
-		IndexedStateLump nmarkers = new(BinaryStateLump.BranchMarkers);
-		IndexedStateLump nusertext = new(BinaryStateLump.BranchUserText);
-		int bnum = 0;
-
-		private int _waitingForBranchFrame = -1;
-		private List<string>? _branchInputs = null;
-		private void CopyNextBranch()
-		{
-			SetStatus($"Converting branch {bnum}");
-			bnum++;
-
-			CopyLump(nframebuffer, writer);
-			CopyLump(ncoreframebuffer, writer);
-			CopyLump(nmarkers, writer);
-			CopyLump(nusertext, writer);
-			// Convert inputs
-			_branchInputs = null!;
-			loader.GetLump(ninput, true, (tr) =>
+			while (loader.GetLump(nheader, false, (TextReader _) => { }))
 			{
-				_branchInputs = convertInputs(tr, true);
-				writer.PutLump(ninput, (tr) =>
+				CopyLump(nframebuffer, writer);
+				CopyLump(ncoreframebuffer, writer);
+				CopyLump(nmarkers, writer);
+				CopyLump(nusertext, writer);
+				// Convert inputs
+				loader.GetLump(ninput, true, (tr) =>
 				{
-					foreach (string inputLine in _branchInputs)
-						tr.WriteLine(inputLine);
+					_branchInputs.Add(convertInputs(tr, true));
+					writer.PutLump(ninput, (tr) =>
+					{
+						foreach (string inputLine in _branchInputs[_branchInputs.Count - 1])
+							tr.WriteLine(inputLine);
+					});
 				});
-			});
-
-			if (fastConvertBox.Checked)
-			{
-				// Update the state
-				writer.PutLump(ncore, (br) => br.Write(frameZeroState));
-				// Update the header's frame number
-				loader.GetLump(nheader, true, (tr) =>
-				{
-					JsonNode header = JsonNode.Parse(tr.ReadToEnd())!;
-					header["Frame"] = 0;
-					writer.PutLump(nheader, (tr) => tr.WriteLine(header.ToJsonString()));
-				});
-				_waitingForBranchFrame = -1;
-			}
-			else
-			{
-				CopyLump(nheader, writer);
-				// GET THE STATE
-				int frame = 0;
-				loader.GetLump(nheader, true, (tr) =>
-				{
-					JsonNode header = JsonNode.Parse(tr.ReadToEnd())!;
-					frame = (int)header["Frame"]!;
-				});
-				statable.LoadStateBinary(frameZeroState);
-				_waitingForBranchFrame = frame;
-			}
-		}
-
-		protected override void UpdateAfter()
-		{
-			base.UpdateAfter();
-			if (!_doingBranches)
-				return;
-
-			while (_waitingForBranchFrame == -1)
-			{
-				bool branchExists = loader.GetLump(nheader, false, (TextReader _) => { });
-				if (!branchExists)
-				{
-					_doingBranches = false;
-					SetStatus("Done!");
-					MainForm.PauseEmulator();
-					writer.Dispose();
-					loader.Dispose();
-					return;
-				}
-
-				CopyNextBranch();
 
 				if (fastConvertBox.Checked)
 				{
-					nheader.Increment();
-					ncore.Increment();
-					ninput.Increment();
-					nframebuffer.Increment();
-					ncoreframebuffer.Increment();
-					nmarkers.Increment();
-					nusertext.Increment();
+					// Update the state
+					writer.PutLump(ncore, statable.SaveStateBinary);
+					// Update the header's frame number
+					loader.GetLump(nheader, true, (tr) =>
+					{
+						JsonNode header = JsonNode.Parse(tr.ReadToEnd())!;
+						header["Frame"] = 0;
+						writer.PutLump(nheader, (tr) => tr.WriteLine(header.ToJsonString()));
+					});
 				}
-			}
-
-			if (_waitingForBranchFrame != -1)
-			{
-				if (_emulator.Frame < _branchInputs!.Count)
-					_inputApi.SetFromMnemonicStr(_branchInputs[_emulator.Frame]);
-
-				if (_emulator.Frame == _waitingForBranchFrame)
+				else
 				{
-					byte[] branchState = statable.CloneSavestate();
-					writer.PutLump(ncore, (br) => br.Write(branchState));
-					_waitingForBranchFrame = -1;
+					CopyLump(nheader, writer);
+					// GET THE STATE
+					int frame = 0;
+					loader.GetLump(nheader, true, (tr) =>
+					{
+						JsonNode header = JsonNode.Parse(tr.ReadToEnd())!;
+						frame = (int)header["Frame"]!;
+					});
+					int currentBranchId = _branchInputs.Count - 1;
+					if (currentBranchId != 0)
+					{
+						int latestFrame = 0;
+						int latestBranch = 0;
+						for (int i = 0; i < currentBranchId; i++)
+						{
+							List<string> inputs = _branchInputs[i];
+							int divergeAt = DivergentPoint(_branchInputs[currentBranchId], inputs, Math.Min(_statesForBranches[i].endFrame, frame) - 1);
+							if (divergeAt > latestFrame)
+							{
+								latestFrame = divergeAt;
+								latestBranch = i;
+							}
+						}
+						_statesForBranches[latestBranch].statesToMake.Add(new() { frame = latestFrame, branch = currentBranchId });
+					}
+					_statesForBranches.Add(new() {
+						stateToLoad = null,
+						statesToMake = new(),
+						endFrame = frame,
+					});
 				}
-			}
 
-			if (_waitingForBranchFrame == -1)
-			{
 				nheader.Increment();
 				ncore.Increment();
 				ninput.Increment();
@@ -620,6 +624,55 @@ namespace MyTool
 				nmarkers.Increment();
 				nusertext.Increment();
 			}
+
+			if (!fastConvertBox.Checked)
+			{
+				ncore = new(BinaryStateLump.BranchCoreData);
+				bnum = 0;
+				SetStatus($"Updating branch {bnum}");
+				statable = _emulator.AsStatable();
+
+				UpdateAfter();
+				MainForm.UnpauseEmulator();
+			}
+		}
+
+		private bool _doingBranches = false;
+		IStatable statable = null!;
+
+		protected override void UpdateAfter()
+		{
+			base.UpdateAfter();
+			if (!_doingBranches)
+				return;
+
+			foreach (var x in _statesForBranches[bnum].statesToMake.Where(t => t.frame == _emulator.Frame))
+			{
+				_statesForBranches[x.branch].stateToLoad = statable.CloneSavestate();
+			}
+
+			if (_emulator.Frame == _statesForBranches[bnum].endFrame)
+			{
+				writer.PutLump(ncore, statable.SaveStateBinary);
+				ncore.Increment();
+
+				bnum++;
+				SetStatus($"Updating branch {bnum}");
+				if (bnum == _branchInputs.Count)
+				{
+					_doingBranches = false;
+					SetStatus("Done!");
+					MainForm.PauseEmulator();
+					writer.Dispose();
+					loader.Dispose();
+					return;
+				}
+				statable.LoadStateBinary(_statesForBranches[bnum].stateToLoad!);
+			}
+
+			List<string> inputs = _branchInputs[bnum];
+			if (_emulator.Frame < inputs.Count)
+				_inputApi.SetFromMnemonicStr(inputs[_emulator.Frame]);
 		}
 
 		protected override void FastUpdateAfter() => UpdateAfter();
