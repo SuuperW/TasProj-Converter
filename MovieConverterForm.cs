@@ -108,7 +108,8 @@ namespace MyTool
 
 		private IMovieController ControllerFromKey(string key)
 		{
-			string[] keys = key.Replace("#", "").Split(new char[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+			string simpleKey = key.Substring(key.IndexOf('#') + 1).Replace("#", "");
+			string[] keys = simpleKey.Replace("#", "").Split(new char[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
 			ControllerDefinition d = new("keyed controller");
 			foreach (var k in keys)
 			{
@@ -162,16 +163,13 @@ namespace MyTool
 					? $"c{mnemonic0.ToUpperInvariant()}" // prepend 'c' to differentiate from L/R buttons -- this only affects the column headers
 					: mnemonic0;
 
-				var type = MovieSession.MovieController.Definition.Axes.ContainsKey(name) ? ColumnType.Axis : ColumnType.Boolean;
-
 				cols[name] = new(
 					name: name,
 					verticalWidth: (Math.Max(maxLength, mnemonic.Length) * 6) + 14,
 					horizontalHeight: (maxLength * 6) + 14,
-					type: type,
 					text: mnemonic)
 				{
-					Rotatable = type is ColumnType.Axis,
+					Rotatable = MovieSession.MovieController.Definition.Axes.ContainsKey(name),
 				};
 			}
 
@@ -187,7 +185,7 @@ namespace MyTool
 			{
 				while (!line.StartsWith("LogKey:"))
 					line = tr.ReadLine();
-				inputKey = line.Substring(8).Trim();
+				inputKey = line.Trim();
 			}
 			line = tr.ReadLine();
 			while (!string.IsNullOrEmpty(line) && !line.Contains("[/Input]"))
@@ -207,11 +205,10 @@ namespace MyTool
 			return newInputList;
 		}
 
-		ZipStateLoader loader = null!;
 		ZipStateSaver writer = null!;
-		void CopyLump(BinaryStateLump lump, ZipStateSaver writer)
+		void CopyLump(BinaryStateLump lump, ZipStateSaver writer, ZipStateLoader copyFrom)
 		{
-			loader.GetLump(lump, false, (br) => 
+			copyFrom.GetLump(lump, false, (br) => 
 			{
 				writer.PutLump(lump, (s) =>
 				{
@@ -278,7 +275,7 @@ namespace MyTool
 			if (Tools.IsLoaded<TAStudio>())
 				return;
 
-			loader = ZipStateLoader.LoadAndDetect(_inputFile, true);
+			ZipStateLoader loader = ZipStateLoader.LoadAndDetect(_inputFile, true);
 			int minorVersion = -1;
 			int majorVersion = -1;
 			loader.GetLump(BinaryStateLump.BizVersion, true, (tr) =>
@@ -372,12 +369,19 @@ namespace MyTool
 			// Now, the temporary .bk2.
 			SetStatus("Creating temporary bk2");
 			string tempFilePath = Path.GetTempFileName();
-			ZipStateSaver bk2Saver = new(tempFilePath, 5);
-			CopyLump(BinaryStateLump.Movieheader, bk2Saver);
-			CopyLump(BinaryStateLump.MovieSaveRam, bk2Saver);
-			CopyLump(BinaryStateLump.UserData, bk2Saver);
-			CopyLump(BinaryStateLump.Corestate, bk2Saver);
-			CopyLump(BinaryStateLump.CorestateText, bk2Saver);
+			FileWriteResult<ZipStateSaver> bk2result = ZipStateSaver.Create(tempFilePath, 5);
+			if (bk2result.IsError)
+			{
+				MessageBox.Show(bk2result.UserFriendlyErrorMessage());
+				return;
+			}
+
+			ZipStateSaver bk2Saver = bk2result.Value!;
+			CopyLump(BinaryStateLump.Movieheader, bk2Saver, loader);
+			CopyLump(BinaryStateLump.MovieSaveRam, bk2Saver, loader);
+			CopyLump(BinaryStateLump.UserData, bk2Saver, loader);
+			CopyLump(BinaryStateLump.Corestate, bk2Saver, loader);
+			CopyLump(BinaryStateLump.CorestateText, bk2Saver, loader);
 			if (syncSettingsToWrite != null)
 			{
 				bk2Saver.PutLump(BinaryStateLump.SyncSettings, (tr) =>
@@ -389,10 +393,10 @@ namespace MyTool
 			{
 				tr.WriteLine("[Input]");
 				tr.Write("LogKey:");
-				tr.WriteLine(Bk2LogEntryGenerator.GenerateLogKey(MovieSession.MovieController.Definition));
+				tr.WriteLine(Bk2LogEntryGenerator.GenerateLogKey(_emulator.ControllerDefinition));
 				tr.WriteLine("[/Input]");
 			});
-			bk2Saver.Dispose();
+			bk2Saver.CloseAndDispose();
 			
 			IMovie tempMovie = new Bk2Movie(MovieSession, tempFilePath);
 			tempMovie.Load(); // WHY DO WE NEED THIS!?
@@ -401,7 +405,13 @@ namespace MyTool
 			MovieSession.StopMovie(false);
 			File.Delete(tempFilePath);
 
-			writer = new(_outputFile, 9);
+			FileWriteResult<ZipStateSaver> writeResult = ZipStateSaver.Create(_outputFile, 9);
+			if (writeResult.IsError)
+			{
+				MessageBox.Show(writeResult.UserFriendlyErrorMessage());
+				return;
+			}
+			writer = writeResult.Value!;
 			if (syncSettingsToWrite != null)
 			{
 				writer.PutLump(BinaryStateLump.SyncSettings, (tr) =>
@@ -412,22 +422,22 @@ namespace MyTool
 
 			// Copy un-modified things
 			SetStatus("Copying data to new file");
-			CopyLump(BinaryStateLump.Comments, writer);
-			CopyLump(BinaryStateLump.Movieheader, writer);
-			CopyLump(BinaryStateLump.Input, writer);
-			CopyLump(BinaryStateLump.LagLog, writer);
-			CopyLump(BinaryStateLump.Markers, writer);
-			CopyLump(BinaryStateLump.MovieSaveRam, writer);
-			CopyLump(BinaryStateLump.Session, writer);
-			CopyLump(BinaryStateLump.Subtitles, writer);
-			CopyLump(BinaryStateLump.Corestate, writer);
-			CopyLump(BinaryStateLump.CorestateText, writer);
-			CopyLump(BinaryStateLump.UserData, writer);
+			CopyLump(BinaryStateLump.Comments, writer, loader);
+			CopyLump(BinaryStateLump.Movieheader, writer, loader);
+			CopyLump(BinaryStateLump.Input, writer, loader);
+			CopyLump(BinaryStateLump.LagLog, writer, loader);
+			CopyLump(BinaryStateLump.Markers, writer, loader);
+			CopyLump(BinaryStateLump.MovieSaveRam, writer, loader);
+			CopyLump(BinaryStateLump.Session, writer, loader);
+			CopyLump(BinaryStateLump.Subtitles, writer, loader);
+			CopyLump(BinaryStateLump.Corestate, writer, loader);
+			CopyLump(BinaryStateLump.CorestateText, writer, loader);
+			CopyLump(BinaryStateLump.UserData, writer, loader);
 			bool hasVerificationLog = loader.GetLump(BinaryStateLump.VerificationLog, false, (TextReader _) => { });
 			if (hasVerificationLog)
 			{
 				MessageBox.Show("Your movie has a verification log. This converter will not re-verify it.");
-				CopyLump(BinaryStateLump.VerificationLog, writer);
+				CopyLump(BinaryStateLump.VerificationLog, writer, loader);
 			}
 			loader.GetLump(BinaryStateLump.StateHistorySettings, false, (tr) => 
 			{
@@ -482,12 +492,13 @@ namespace MyTool
 					{
 						RollColumn c = kvp.Value;
 						JsonObject jc = new JsonObject();
+						jc["VerticalWidth"] = c.VerticalWidth;
+						jc["HorizontalHeight"] = c.HorizontalHeight;
 						jc["Width"] = c.Width;
 						jc["Left"] = c.Left;
 						jc["Right"] = c.Right;
 						jc["Name"] = c.Name;
 						jc["Text"] = c.Text;
-						jc["Type"] = (int)c.Type;
 						jc["Visible"] = c.Visible;
 						jc["Emphasis"] = c.Emphasis;
 						jc["Rotatable"] = c.Rotatable;
@@ -555,10 +566,10 @@ namespace MyTool
 
 			while (loader.GetLump(nheader, false, (TextReader _) => { }))
 			{
-				CopyLump(nframebuffer, writer);
-				CopyLump(ncoreframebuffer, writer);
-				CopyLump(nmarkers, writer);
-				CopyLump(nusertext, writer);
+				CopyLump(nframebuffer, writer, loader);
+				CopyLump(ncoreframebuffer, writer, loader);
+				CopyLump(nmarkers, writer, loader);
+				CopyLump(nusertext, writer, loader);
 				// Convert inputs
 				loader.GetLump(ninput, true, (tr) =>
 				{
@@ -568,6 +579,8 @@ namespace MyTool
 						foreach (string inputLine in _branchInputs[_branchInputs.Count - 1])
 							tr.WriteLine(inputLine);
 					});
+
+					if (fastConvertBox.Checked) _branchInputs.Clear(); // don't need to keep this
 				});
 
 				if (fastConvertBox.Checked)
@@ -584,7 +597,7 @@ namespace MyTool
 				}
 				else
 				{
-					CopyLump(nheader, writer);
+					CopyLump(nheader, writer, loader);
 					// GET THE STATE
 					int frame = 0;
 					loader.GetLump(nheader, true, (tr) =>
@@ -635,6 +648,13 @@ namespace MyTool
 				UpdateAfter();
 				MainForm.UnpauseEmulator();
 			}
+			else
+			{
+				writer.CloseAndDispose();
+				SetStatus("Done");
+			}
+
+			loader.Dispose();
 		}
 
 		private bool _doingBranches = false;
@@ -663,8 +683,7 @@ namespace MyTool
 					_doingBranches = false;
 					SetStatus("Done!");
 					MainForm.PauseEmulator();
-					writer.Dispose();
-					loader.Dispose();
+					writer.CloseAndDispose();
 					return;
 				}
 				statable.LoadStateBinary(_statesForBranches[bnum].stateToLoad!);
