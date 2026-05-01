@@ -53,6 +53,20 @@ namespace MyTool
 			Controls.Add(convertButton = new Button { Text = "Convert", Top = 88, Left = 10 });
 			Controls.Add(fastConvertBox = new CheckBox { Text = "Fast convert branches", AutoSize = true, Top = 110, Left = 10 });
 			Controls.Add(statusLabel = new Label { AutoSize = true, Text = "", Top = 132, Left = 5 });
+			Controls.Add(new Label()
+			{
+				AutoSize = true,
+				Top = 154,
+				Left = 5,
+				Text = "Instructions:"
+					+ "\n1) Open the game your movie is for."
+					+ "\n2) If the new version of EmuHawk includes new settings for this core, set them appropriately. (E.g. for melonDS: touch interpolation -> false)"
+					+ "\n3) Choose the movie to be converted as \"input file\"."
+					+ "\n4) Choose where you want to save the new, converted movie as \"output file\"."
+					+ "\n5) If you have branches, \"fast convert branches\" will make them all be on frame 0. Disable if that's not OK."
+					+ "\n6) Click convert. Wait."
+					+ "\n7) If not using \"fast convert branches\", wait some more. Wait until it says \"Done\""
+			});
 			fastConvertBox.Checked = true;
 
 			this.Width = 340;
