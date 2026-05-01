@@ -1,0 +1,1 @@
+To use this tool, download the .zip file (or build its contents yourself). Extract the files and place them in the "ExternalTools" folder where BizHawk is installed. The folder already exists. Then in BizHawk select Tools -> External Tool -> Tasproj Converter. Additional instructions are displayed in the tool.
