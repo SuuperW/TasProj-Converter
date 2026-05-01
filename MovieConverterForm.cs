@@ -48,11 +48,11 @@ namespace MyTool
 			SuspendLayout();
 			Controls.Add(inputFilenameLabel = new Label { AutoSize = true, Text = "Input file: ", Top = 24, Left = 5 });
 			Controls.Add(outputFilenameLabel = new Label { AutoSize = true, Text = "Output file: ", Top = 42, Left = 5 });
-			Controls.Add(chooseInputButton = new Button { Text = "Choose input file", Top = 64, Left = 10 });
-			Controls.Add(chooseOutputButton = new Button { Text = "Choose output file", Top = 64, Left = 90 });
-			Controls.Add(convertButton = new Button { Text = "Convert", Top = 64, Left = 180 });
-			Controls.Add(fastConvertBox = new CheckBox { Text = "Fast convert branches", AutoSize = true, Top = 88, Left = 10 });
-			Controls.Add(statusLabel = new Label { AutoSize = true, Text = "", Top = 110, Left = 5 });
+			Controls.Add(chooseInputButton = new Button { Text = "Choose input file", Top = 64, Left = 10, Width = 100 });
+			Controls.Add(chooseOutputButton = new Button { Text = "Choose output file", Top = 64, Left = 120, Width = 100 });
+			Controls.Add(convertButton = new Button { Text = "Convert", Top = 88, Left = 10 });
+			Controls.Add(fastConvertBox = new CheckBox { Text = "Fast convert branches", AutoSize = true, Top = 110, Left = 10 });
+			Controls.Add(statusLabel = new Label { AutoSize = true, Text = "", Top = 132, Left = 5 });
 			fastConvertBox.Checked = true;
 
 			this.Width = 340;
@@ -69,6 +69,13 @@ namespace MyTool
 			ResumeLayout(performLayout: false);
 			PerformLayout();
 		}
+
+		protected override void OnFormClosing(FormClosingEventArgs e)
+		{
+			base.OnFormClosing(e);
+			writer?.Abort();
+		}
+		
 
 		private void ChooseInput(object sender, EventArgs e)
 		{
@@ -205,7 +212,7 @@ namespace MyTool
 			return newInputList;
 		}
 
-		ZipStateSaver writer = null!;
+		ZipStateSaver? writer = null;
 		void CopyLump(BinaryStateLump lump, ZipStateSaver writer, ZipStateLoader copyFrom)
 		{
 			copyFrom.GetLump(lump, false, (br) => 
@@ -261,6 +268,48 @@ namespace MyTool
 			public int endFrame;
 		}
 		private List<StateThing> _statesForBranches = new();
+
+		void HandleColumnChanges(JsonArray colElements)
+		{
+			Dictionary<string, JsonNode> colMap = new();
+			foreach (JsonNode? col in colElements)
+			{
+				if (col!["Name"] == null) throw new Exception("Invalid client settings in movie.");
+				if (col["Text"] == null) throw new Exception("Invalid client settings in movie.");
+				string? name = (string)col["Name"]!;
+				if (name != "CursorColumn" && name != "FrameColumn" && name != null)
+					colMap[name] = col;
+			}
+					
+			Dictionary<string, RollColumn> currentCoreCols = GetColumnsByCopyingTAStudioLogic();
+			foreach (var kvp in currentCoreCols)
+			{
+				// if not already in colMap, add.
+				if (!colMap.ContainsKey(kvp.Key))
+				{
+					RollColumn c = kvp.Value;
+					JsonObject jc = new JsonObject();
+					jc["VerticalWidth"] = c.VerticalWidth;
+					jc["HorizontalHeight"] = c.HorizontalHeight;
+					jc["Width"] = c.Width;
+					jc["Left"] = c.Left;
+					jc["Right"] = c.Right;
+					jc["Name"] = c.Name;
+					jc["Text"] = c.Text;
+					jc["Visible"] = c.Visible;
+					jc["Emphasis"] = c.Emphasis;
+					jc["Rotatable"] = c.Rotatable;
+					colElements.Add(jc);
+				}
+			}
+
+			foreach (var kvp in colMap)
+			{
+				// if not in current, remove
+				if (!currentCoreCols.ContainsKey(kvp.Key))
+					colElements.Remove(colElements.First(n => (string)n!["Name"]! == kvp.Key));
+			}
+		}
 
 		private void Convert(object sender, EventArgs e)
 		{
@@ -474,43 +523,18 @@ namespace MyTool
 				// Now we have to handle columns.
 				JsonNode jdoc = JsonNode.Parse(json)!;
 				JsonArray colElements = jdoc["o"]!["Columns"]!.AsArray();
-				Dictionary<string, JsonNode> colMap = new();
-				foreach (JsonNode? col in colElements)
-				{
-					if (col!["Name"] == null) throw new Exception("Invalid client settings in movie.");
-					if (col["Text"] == null) throw new Exception("Invalid client settings in movie.");
-					string? name = (string)col["Name"]!;
-					if (name != "CursorColumn" && name != "FrameColumn" && name != null)
-						colMap[name] = col;
-				}
-					
-				Dictionary<string, RollColumn> currentCoreCols = GetColumnsByCopyingTAStudioLogic();
-				foreach (var kvp in currentCoreCols)
-				{
-					// if not already in colMap, add.
-					if (!colMap.ContainsKey(kvp.Key))
-					{
-						RollColumn c = kvp.Value;
-						JsonObject jc = new JsonObject();
-						jc["VerticalWidth"] = c.VerticalWidth;
-						jc["HorizontalHeight"] = c.HorizontalHeight;
-						jc["Width"] = c.Width;
-						jc["Left"] = c.Left;
-						jc["Right"] = c.Right;
-						jc["Name"] = c.Name;
-						jc["Text"] = c.Text;
-						jc["Visible"] = c.Visible;
-						jc["Emphasis"] = c.Emphasis;
-						jc["Rotatable"] = c.Rotatable;
-						colElements.Add(jc);
-					}
-				}
 
-				foreach (var kvp in colMap)
+				// Add columns for inputs that are new in this version, and remove old ones.
+				if (colElements[0]!.GetValueKind() == JsonValueKind.Object)
+					HandleColumnChanges(colElements);
+				else if (colElements[0]!.GetValueKind() == JsonValueKind.Array)
 				{
-					// if not in current, remove
-					if (!currentCoreCols.ContainsKey(kvp.Key))
-						colElements.Remove(colElements.First(n => (string)n!["Name"]! == kvp.Key));
+					foreach (JsonArray rollColElements in colElements.OfType<JsonArray>())
+						HandleColumnChanges(rollColElements);
+				}
+				else
+				{
+					throw new Exception("Unexpected columns JSON in the input file.");
 				}
 					
 				writer.PutLump(BinaryStateLump.ClientSettings, (s) =>
@@ -673,7 +697,7 @@ namespace MyTool
 
 			if (_emulator.Frame == _statesForBranches[bnum].endFrame)
 			{
-				writer.PutLump(ncore, statable.SaveStateBinary);
+				writer!.PutLump(ncore, statable.SaveStateBinary);
 				ncore.Increment();
 
 				bnum++;
@@ -684,6 +708,7 @@ namespace MyTool
 					SetStatus("Done!");
 					MainForm.PauseEmulator();
 					writer.CloseAndDispose();
+					writer = null;
 					return;
 				}
 				statable.LoadStateBinary(_statesForBranches[bnum].stateToLoad!);
